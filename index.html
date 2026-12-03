@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Raumklima</title>
+<style>
+:root{--bg:#eef1f3;--card:#fff;--tx:#14201f;--mu:#5d6b6a;--bd:#d9e0e0;--ac:#0f766e;--ok:#15803d;--wa:#b45309;--bad:#b91c1c;--na:#8a9594}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1514;--card:#162120;--tx:#e6efee;--mu:#93a5a3;--bd:#263534;--ac:#2dd4bf;--ok:#4ade80;--wa:#fbbf24;--bad:#f87171;--na:#6b7a79}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom))}
+main{max-width:720px;margin:0 auto}
+h1{font-size:1.5rem;margin:0 0 4px}
+.mu{color:var(--mu);font-size:.9rem}
+.bar{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:16px}
+button,input{font:inherit;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--tx);padding:9px 14px}
+button{cursor:pointer}
+button.on{background:var(--ac);border-color:var(--ac);color:#fff}
+:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+#login{max-width:340px;margin:12vh auto 0;display:grid;gap:10px}
+#login input{width:100%}
+#err{color:var(--bad);min-height:1.4em;font-size:.9rem}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.room{background:var(--card);border:1px solid var(--bd);border-left:6px solid var(--na);border-radius:10px;padding:12px 14px}
+.room.ok{border-left-color:var(--ok)}.room.wa{border-left-color:var(--wa)}.room.bad{border-left-color:var(--bad)}
+.room h2{font-size:1rem;margin:0}
+.t{font-size:2.2rem;font-weight:700;line-height:1.1;margin:6px 0 2px}
+.st{font-size:.85rem;font-weight:600}
+.ok .st{color:var(--ok)}.wa .st{color:var(--wa)}.bad .st{color:var(--bad)}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.ctl .sp{flex:1}
+.box{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;height:320px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<form id="login" hidden>
+  <h1>Raumklima</h1>
+  <input id="em" type="email" placeholder="E-Mail" autocomplete="username" required>
+  <input id="pw" type="password" placeholder="Passwort" autocomplete="current-password" required>
+  <button class="on">Anmelden</button>
+  <div id="err" role="alert"></div>
+</form>
+
+<section id="app" hidden>
+  <div class="bar"><div><h1>Raumklima</h1><div class="mu" id="upd">Lädt …</div></div><button id="out">Abmelden</button></div>
+  <div class="grid" id="cards"></div>
+  <div class="ctl">
+    <button data-m="temperature" class="on">Temperatur</button>
+    <button data-m="humidity">Luftfeuchte</button>
+    <span class="sp"></span>
+    <button data-d="1" class="on">24 Std.</button>
+    <button data-d="7">7 Tage</button>
+  </div>
+  <div class="box"><canvas id="ch"></canvas></div>
+  <p class="mu">Grün: Luftfeuchte unter 60 % und mindestens 16 °C. Gelb: ab 60 % oder unter 16 °C. Rot: ab 70 % oder unter 14 °C.</p>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script>
+const URL_='https://wfzvvegkgrqovitcoxml.supabase.co';
+const KEY='sb_publishable_H2E8Z7o12_zclE3C7cWaBg_vT1jV67f';
+const ROOMS={wohnzimmer:['Wohnzimmer','#0f766e'],schlafzimmer:['Schlafzimmer','#7c3aed'],bad:['Bad','#0369a1'],kueche:['Küche','#c2410c']};
+const $=s=>document.querySelector(s);
+let sess=null,metric='temperature',days=1,data=[],chart=null,timer=null;
+try{sess=JSON.parse(localStorage.getItem('rk'))}catch(e){}
+const save=v=>{sess=v;try{v?localStorage.setItem('rk',JSON.stringify(v)):localStorage.removeItem('rk')}catch(e){}};
+
+async function auth(grant,body){
+  const r=await fetch(URL_+'/auth/v1/token?grant_type='+grant,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok)throw new Error('auth');
+  const j=await r.json();save({access:j.access_token,refresh:j.refresh_token});
+}
+async function api(path,range){
+  for(let i=0;i<2;i++){
+    const r=await fetch(URL_+'/rest/v1/'+path,{headers:{apikey:KEY,Authorization:'Bearer '+sess.access,'Range-Unit':'items',Range:range}});
+    if(r.status===401&&i===0){await auth('refresh_token',{refresh_token:sess.refresh});continue}
+    if(r.status===416)return [];
+    if(!r.ok)throw new Error('api');
+    return r.json();
+  }
+}
+async function load(){
+  try{
+    const since=encodeURIComponent(new Date(Date.now()-days*864e5).toISOString());
+    let rows=[],off=0;
+    for(;;){
+      const p=await api('readings?select=created_at,room,temperature,humidity&created_at=gte.'+since+'&order=created_at.asc',off+'-'+(off+999));
+      rows=rows.concat(p);if(p.length<1000)break;off+=1000;
+    }
+    data=rows;draw();
+  }catch(e){
+    if(!sess){show(false)}else{$('#upd').textContent='Daten konnten nicht geladen werden. Seite neu laden oder erneut anmelden.'}
+  }
+}
+function status(t,h,age){
+  if(age>30)return['na','Keine aktuellen Daten'];
+  if(h>=70||t<14)return['bad','Schimmelrisiko'];
+  if(h>=60||t<16)return['wa','Beobachten'];
+  return['ok','Alles in Ordnung'];
+}
+function draw(){
+  const by={};for(const k in ROOMS)by[k]=[];
+  for(const r of data)if(by[r.room])by[r.room].push(r);
+  let html='',newest=0;
+  for(const k in ROOMS){
+    const a=by[k],l=a[a.length-1];
+    if(!l){html+=`<div class="room"><h2>${ROOMS[k][0]}</h2><div class="t">–</div><div class="st">Keine Daten</div></div>`;continue}
+    const ts=Date.parse(l.created_at),age=(Date.now()-ts)/60000,t=Number(l.temperature),h=Number(l.humidity);
+    newest=Math.max(newest,ts);
+    const[c,txt]=status(t,h,age);
+    html+=`<div class="room ${c}"><h2>${ROOMS[k][0]}</h2><div class="t">${t.toFixed(1)} °C</div><div>${h.toFixed(0)} % Luftfeuchte</div><div class="st">${txt}</div></div>`;
+  }
+  $('#cards').innerHTML=html;
+  $('#upd').textContent=newest?'Letzte Messung: '+new Date(newest).toLocaleString('de-DE',{weekday:'short',hour:'2-digit',minute:'2-digit'})+' Uhr':'Noch keine Messwerte';
+  const sets=Object.keys(ROOMS).map(k=>({label:ROOMS[k][0],borderColor:ROOMS[k][1],backgroundColor:ROOMS[k][1],borderWidth:2,pointRadius:0,tension:.2,
+    data:by[k].filter(r=>r[metric]!=null).map(r=>({x:Date.parse(r.created_at),y:Number(r[metric])}))}));
+  const fmt=v=>new Date(v).toLocaleString('de-DE',days>1?{weekday:'short',hour:'2-digit',minute:'2-digit'}:{hour:'2-digit',minute:'2-digit'});
+  const unit=metric==='temperature'?' °C':' %';
+  if(chart)chart.destroy();
+  chart=new Chart($('#ch'),{type:'line',data:{datasets:sets},options:{
+    parsing:false,animation:false,responsive:true,maintainAspectRatio:false,interaction:{mode:'nearest',axis:'x',intersect:false},
+    plugins:{decimation:{enabled:true,algorithm:'lttb',samples:300},legend:{position:'bottom'},
+      tooltip:{callbacks:{title:i=>fmt(i[0].parsed.x),label:c=>c.dataset.label+': '+c.parsed.y.toFixed(1)+unit}}},
+    scales:{x:{type:'linear',ticks:{maxTicksLimit:6,callback:fmt}},y:{ticks:{callback:v=>v+unit}}}}});
+}
+function show(on){$('#login').hidden=on;$('#app').hidden=!on;clearInterval(timer);if(on){load();timer=setInterval(load,300000)}}
+$('#login').addEventListener('submit',async e=>{
+  e.preventDefault();$('#err').textContent='';
+  try{await auth('password',{email:$('#em').value,password:$('#pw').value});$('#pw').value='';show(true)}
+  catch(x){$('#err').textContent='Anmeldung fehlgeschlagen. E-Mail oder Passwort prüfen.'}
+});
+$('#out').onclick=()=>{save(null);data=[];show(false)};
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{metric=b.dataset.m;document.querySelectorAll('[data-m]').forEach(x=>x.classList.toggle('on',x===b));draw()});
+document.querySelectorAll('[data-d]').forEach(b=>b.onclick=()=>{days=+b.dataset.d;document.querySelectorAll('[data-d]').forEach(x=>x.classList.toggle('on',x===b));load()});
+show(!!sess);
+</script>
+</body>
+</html>
